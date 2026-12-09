@@ -1,12 +1,20 @@
 """The long-running service: every AI user of the company in one process.
 
-The AI agent snapshot datasource does the work: it reads the local devagents
-store, writes one WorkAtom per AI user, conversation and closed window
-(CLIProxy, MiniLM fallback), and while idle runs the WorkFootPrint generator
-(``worktwins_ai_agents.footprint``) and submits each AI user's footprint to
-``/companies/{company}/ai-users/{user}/workfootprints`` with the signed-in
-collaborator's token. This module builds its configuration, keeps the AI user
-list fresh and restarts the stream when that list changes.
+Two independent parts:
+
+- Processing, always: the AI agent snapshot datasource reads the local DevAgents
+  store from its first chat, writes one WorkAtom per AI user, conversation and
+  closed window (CLIProxy, MiniLM fallback) and, while idle, builds and saves each
+  AI user's WorkFootPrint (``semantizer_target`` "none"). No sign-in is needed.
+- Posting, only during a live session: when DevAgents has handed over a member's
+  verified token (``session/session.json``), the AI user list is refreshed from
+  the user service and every unsent WorkFootPrint is submitted
+  (:mod:`worktwins_ai_agents.submit`).
+
+The AI user list (which ``[agent:<role>]`` is which ``ai_`` id) comes from the
+user service and is cached, so processing goes on between sessions. Before the
+first session there is no list yet; the datasource then starts with the first
+list, from the first chat, so nothing is lost.
 """
 
 from __future__ import annotations
@@ -15,16 +23,20 @@ import importlib.util
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 
 from . import directory
-from .auth import Session, SignInRequired
+from .session import LiveSession
 from .settings import Settings
+from .submit import Submitter
 
 log = logging.getLogger("worktwins_ai_agents")
 DATASOURCE_CLASS = "SubjectiveAIAgentSubjectiveSnapshotDataSourceDataSource"
+TICK_SECONDS = 60
 
 
 def load_datasource_module(settings: Settings):
@@ -38,6 +50,21 @@ def load_datasource_module(settings: Settings):
     return module
 
 
+def first_chat_time(settings: Settings) -> str:
+    """ISO time of the oldest turn in the DevAgents store (read-only), or "" when there is none."""
+    path = os.path.join(settings.devagents_home, "language_models.sqlite3")
+    if not os.path.exists(path):
+        return ""
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10) as db:
+            row = db.execute("SELECT MIN(created) FROM turns").fetchone()
+    except sqlite3.Error:
+        return ""
+    if not row or not row[0]:
+        return ""
+    return datetime.fromtimestamp(float(row[0]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def connection(settings: Settings, users: list[dict], **overrides) -> dict:
     """The datasource's connection settings for this company server."""
     conn = {
@@ -45,39 +72,37 @@ def connection(settings: Settings, users: list[dict], **overrides) -> dict:
         "devagents_home": settings.devagents_home,
         "company_id": settings.company_id,
         "ai_users": json.dumps(users),
-        "agent_home_root": str(settings.company_dir),
+        "agent_home_root": str(settings.state_root),
         "window_minutes": settings.window_minutes,
         "footprint_enabled": True,
         "footprint_interval_minutes": settings.footprint_interval_minutes,
         "footprint_generator_module": "worktwins_ai_agents.footprint",
         "workfootprint_dir": str(settings.workfootprint_dir),
-        "semantizer_url": settings.semantizer_url,
-        "semantizer_auth": "firebase",
-        "semantizer_target": "company_ai_user",
-        "firebase_api_key": settings.firebase_api_key,
-        "firebase_credentials_file": str(settings.credentials_file),
+        "semantizer_target": "none",  # this service submits, only during a live session
         "share_representative_text": False,
         "cliproxy_env_file": settings.cliproxy_env_file,
         "fallback_enabled": True,
         "include_transcript": False,
     }
-    if settings.backfill_since:
-        conn["backfill_since"] = settings.backfill_since
+    # Every chat counts: start at the first one unless a limit is configured.
+    since = settings.backfill_since or first_chat_time(settings)
+    if since:
+        conn["backfill_since"] = since
     conn.update(overrides)
     return conn
 
 
 def make_datasource(settings: Settings, users: list[dict], stop_event=None, **overrides):
     module = load_datasource_module(settings)
-    runtime = {"ds_connection_tmp_space": str(settings.company_dir / "tmp"), "connection_name": "worktwins_ai_agents"}
+    runtime = {"ds_connection_tmp_space": str(settings.state_root / "tmp"), "connection_name": "worktwins_ai_agents"}
     if stop_event is not None:
         runtime["pipeline_stop_event"] = stop_event
     return getattr(module, DATASOURCE_CLASS)(connection=connection(settings, users, **overrides), config=runtime)
 
 
 def prepare_environment(settings: Settings) -> None:
-    settings.company_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.environ.setdefault("HF_HOME", str(settings.state_root / "hf"))
+    settings.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.environ.setdefault("HF_HOME", str(settings.hf_home))
     os.environ.setdefault("WORKFOOTPRINT_DIR", str(settings.workfootprint_dir))
     os.environ.setdefault("WORKTWINS_AI_AGENTS_PLUGIN", str(settings.plugin_dir))
     os.environ.setdefault("CLIPROXY_ENV_FILE", settings.cliproxy_env_file)
@@ -85,50 +110,74 @@ def prepare_environment(settings: Settings) -> None:
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 
-def current_users(settings: Settings, session: Session) -> tuple[list[dict], str]:
-    try:
-        token = session.id_token()
-    except SignInRequired as exc:
-        log.warning("%s", exc)
-        token = None
-    except Exception as exc:  # network: keep going with the saved list
-        log.warning("sign-in refresh failed: %s", type(exc).__name__)
-        token = None
-    return directory.load(settings, token)
+class Service:
+    """One tick a minute: keep the AI user list, keep the stream running, post during a live session."""
 
+    def __init__(self, settings: Settings, stop: threading.Event):
+        self.settings = settings
+        self.stop = stop
+        self.session = LiveSession(settings)
+        self.submitter = Submitter(settings)
+        self.users, self.source = directory.load(settings, None)
+        self.list_refreshed_at = 0.0
+        self.worker: threading.Thread | None = None
+        self.stream_stop: threading.Event | None = None
+        self.was_live: bool | None = None
 
-NOT_SIGNED_IN_POLL_SECONDS = 60
+    def tick(self) -> None:
+        token = self.session.token_or_none()
+        live = token is not None
+        if live != self.was_live:
+            log.info("live session: %s", "yes, posting WorkFootPrints" if live else
+                     "no; processing only (posting resumes when a collaborator uses DevAgents)")
+            self.was_live = live
+        if token and time.time() - self.list_refreshed_at >= self.settings.directory_refresh_minutes * 60:
+            fresh, source = directory.load(self.settings, token)
+            if source == "user_service":
+                self.list_refreshed_at = time.time()
+                if fresh != self.users:
+                    log.info("AI user list: %d -> %d", len(self.users), len(fresh))
+                    self.users, self.source = fresh, source
+                    self._stop_stream()
+        if self.users and (self.worker is None or not self.worker.is_alive()):
+            self._start_stream()
+        if token and self.users:
+            self.submitter.submit_pending(self.users, token, on_unauthorized=self.session.forget)
+
+    def _start_stream(self) -> None:
+        log.info("processing %d AI users of %s", len(self.users), self.settings.company_id)
+        self.stream_stop = threading.Event()
+        self.worker = threading.Thread(target=_stream, args=(self.settings, list(self.users), self.stream_stop),
+                                       daemon=True)
+        self.worker.start()
+
+    def _stop_stream(self) -> None:
+        if self.stream_stop is not None:
+            self.stream_stop.set()
+        if self.worker is not None:
+            self.worker.join(timeout=600)
+        self.worker = None
+
+    def close(self) -> None:
+        self._stop_stream()
 
 
 def run(settings: Settings, stop: threading.Event | None = None) -> None:
-    """Run until stopped. Restarts the datasource stream when the AI user list changes."""
+    """Run until stopped."""
     prepare_environment(settings)
     stop = stop or threading.Event()
-    session = Session(settings)
-    while not stop.is_set():
-        users, source = current_users(settings, session)
-        if not users:
-            # Not signed in yet (no list, no cache): look again every minute, so a
-            # `worktwins-ai-agents login` takes effect without a restart.
-            delay = NOT_SIGNED_IN_POLL_SECONDS if source == "none" else settings.directory_refresh_minutes * 60
-            log.warning("no AI users (list source: %s); retrying in %d s", source, delay)
-            stop.wait(delay)
-            continue
-        log.info("serving %d AI users of %s (list from %s)", len(users), settings.company_id, source)
-        stream_stop = threading.Event()
-        worker = threading.Thread(target=_stream, args=(settings, users, stream_stop), daemon=True)
-        worker.start()
-        while not stop.is_set() and worker.is_alive():
-            if stop.wait(settings.directory_refresh_minutes * 60):
-                break
-            fresh, fresh_source = current_users(settings, session)
-            if fresh_source == "user_service" and fresh != users:
-                log.info("AI user list changed (%d -> %d); restarting", len(users), len(fresh))
-                break
-        stream_stop.set()
-        worker.join(timeout=600)
-        if not stop.is_set() and not worker.is_alive():
-            stop.wait(5)
+    svc = Service(settings, stop)
+    if not svc.users:
+        log.info("no AI user list yet; it is fetched during the first live session")
+    try:
+        while not stop.is_set():
+            try:
+                svc.tick()
+            except Exception:  # keep the service alive; the next tick retries
+                log.exception("tick failed")
+            stop.wait(TICK_SECONDS)
+    finally:
+        svc.close()
 
 
 def _stream(settings: Settings, users: list[dict], stream_stop: threading.Event) -> None:

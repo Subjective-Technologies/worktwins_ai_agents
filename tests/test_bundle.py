@@ -6,11 +6,12 @@ import hashlib
 import json
 import math
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from worktwins_ai_agents import auth, directory, footprint, service
+from worktwins_ai_agents import directory, footprint, service, session, submit
 from worktwins_ai_agents.http import HttpError
 from worktwins_ai_agents.settings import load
 
@@ -24,7 +25,9 @@ COMPANY = "company_acme1"
 @pytest.fixture
 def settings(tmp_path):
     return load({"WORKTWINS_COMPANY_ID": COMPANY, "WORKTWINS_AI_AGENTS_STATE": str(tmp_path / "state"),
-                 "WORKTWINS_DASHBOARD_URL": "https://dash.test", "WORKTWINS_USERS_GATEWAY_URL": "https://gw.test/users"})
+                 "CLIPROXY_ENV_FILE": str(tmp_path / "no-devagents.env"),
+                 "SUBJECTIVE_DEVAGENTS_HOME": str(tmp_path / "no-chat"),
+                 "WORKTWINS_USERS_GATEWAY_URL": "https://gw.test/users"})
 
 
 class FakeEmbedder:
@@ -143,7 +146,7 @@ def test_non_generate_commands_are_the_packages_own(monkeypatch):
     assert seen == [["submission", "--exclude", ""]]
 
 
-# ------------------------------------------------------------------- sign-in
+# -------------------------------------------------------------- live session
 
 
 def _token(claims):
@@ -152,65 +155,28 @@ def _token(claims):
     return f"h.{payload}.s"
 
 
-class FakeHttp:
-    def __init__(self, permissions=("view",), rotate=None):
-        self.permissions = list(permissions)
-        self.rotate = rotate
-        self.calls = []
-
-    def __call__(self, method, url, *, body=None, form=None, token=None, timeout=30):
-        self.calls.append((method, url.split("?")[0], token))
-        if "securetoken" in url:
-            if form["refresh_token"] == "bad":
-                raise HttpError(400)
-            return {"id_token": _token({"sub": "uid-1", "user_id": "uid-1", "email": "a@b.c"}),
-                    "refresh_token": self.rotate or form["refresh_token"], "expires_in": "3600"}
-        if url.endswith("/my-permissions"):
-            return {"user_id": "uid-1", "company_id": COMPANY, "permissions": self.permissions}
-        if url.endswith("/server-sign-in/redeem"):
-            if body["code"] == "404":
-                raise HttpError(404)
-            return {"refresh_token": "from-code"}
-        raise AssertionError(url)
+def write_session(settings, user="uid-1", lifetime=3600, token=None):
+    settings.session_file.parent.mkdir(parents=True, exist_ok=True)
+    token = token or _token({"sub": user, "email": "a@b.c"})
+    settings.session_file.write_text(json.dumps({"user_id": user, "company_name": "Acme", "id_token": token,
+                                                 "expires_at": time.time() + lifetime}))
+    return token
 
 
-def test_sign_in_checks_the_company_and_stores_the_token_privately(settings, monkeypatch):
-    fake = FakeHttp(rotate="rotated-1")
-    monkeypatch.setattr(auth, "request_json", fake)
-    session = auth.Session(settings)
-    who = session.sign_in("refresh-0")
-    assert who == {"user_id": "uid-1", "email": "a@b.c", "permissions": ["view"]}
-    stored = json.loads(settings.credentials_file.read_text())
-    assert stored["refresh_token"] == "rotated-1" and stored["company_id"] == COMPANY
-    assert settings.credentials_file.stat().st_mode & 0o777 == 0o600
-    assert settings.company_dir.stat().st_mode & 0o777 == 0o700
-    assert session.describe()["signed_in"] is True
-
-    fake.rotate = "rotated-2"
-    fresh = auth.Session(settings)
-    assert auth.jwt_claims(fresh.id_token())["sub"] == "uid-1"
-    assert json.loads(settings.credentials_file.read_text())["refresh_token"] == "rotated-2"
-
-
-def test_sign_in_refuses_non_collaborators_and_bad_tokens(settings, monkeypatch):
-    monkeypatch.setattr(auth, "request_json", FakeHttp(permissions=()))
-    with pytest.raises(auth.SignInRequired):
-        auth.Session(settings).sign_in("refresh-0")
-    assert not settings.credentials_file.exists()
-    monkeypatch.setattr(auth, "request_json", FakeHttp())
-    with pytest.raises(auth.SignInRequired):
-        auth.Session(settings).sign_in("bad")
-    with pytest.raises(auth.SignInRequired, match="login"):
-        auth.Session(settings).id_token()
-
-
-def test_dashboard_code_is_redeemed_for_the_token(settings, monkeypatch):
-    monkeypatch.setattr(auth, "request_json", FakeHttp())
-    session = auth.Session(settings)
-    assert session.sign_in_url() == f"https://dash.test/server-sign-in?company_id={COMPANY}"
-    assert session.redeem_code(" abc ") == "from-code"
-    with pytest.raises(auth.SignInRequired, match="refresh-token-stdin"):
-        session.redeem_code("404")
+def test_live_session_is_the_devagents_hand_off_while_valid(settings):
+    live = session.LiveSession(settings)
+    assert live.token_or_none() is None and live.describe() == {"live": False}
+    with pytest.raises(session.NoLiveSession):
+        live.id_token()
+    token = write_session(settings)
+    assert live.id_token() == token
+    assert live.describe()["live"] is True and live.describe()["email"] == "a@b.c"
+    write_session(settings, lifetime=60)              # under two minutes left: not used
+    assert live.token_or_none() is None and settings.session_file.exists()
+    write_session(settings, lifetime=-1)              # expired: removed
+    assert live.token_or_none() is None and not settings.session_file.exists()
+    write_session(settings, token=_token({"sub": "someone-else"}))   # subject must be the user id
+    assert live.token_or_none() is None
 
 
 # ------------------------------------------------------------------ AI users
@@ -244,20 +210,147 @@ def test_ai_user_list_pages_filters_and_falls_back_to_the_saved_copy(settings, m
 # ------------------------------------------------------------------- service
 
 
-def test_service_configures_the_datasource_for_this_company(settings):
+def test_settings_follow_the_company_server_layout(tmp_path):
+    devagents_env = tmp_path / "devagents.env"
+    devagents_env.write_text("COORDINATION_COMPANY_ID=company_fromenv1\nSUBJECTIVE_CHAT_HOME=/home/x/.chat\n")
+    state = tmp_path / "data"
+    state.mkdir()
+    (state / "config.env").write_text("# overrides\nWORKTWINS_FOOTPRINT_INTERVAL_MINUTES=15\nSEMANTIZER_URL='https://s.test'\n")
+    s = load({"WORKTWINS_AI_AGENTS_STATE": str(state), "CLIPROXY_ENV_FILE": str(devagents_env)})
+    assert s.company_id == "company_fromenv1" and s.devagents_home == "/home/x/.chat"
+    assert s.footprint_interval_minutes == 15 and s.semantizer_url == "https://s.test"
+    assert s.session_file == state / "session" / "session.json" and s.user_dir("ai_1") == state / "ai_1"
+    assert s.hf_home == state / "hf"
+    # The process environment wins over config.env.
+    assert load({"WORKTWINS_AI_AGENTS_STATE": str(state), "CLIPROXY_ENV_FILE": str(devagents_env),
+                 "WORKTWINS_FOOTPRINT_INTERVAL_MINUTES": "5"}).footprint_interval_minutes == 5
+    assert str(load.__globals__["DEFAULT_STATE"]) == "/subjective/data/worktwins_ai_agents"
+
+
+def test_settings_need_a_company(tmp_path):
+    with pytest.raises(SystemExit):
+        load({"WORKTWINS_COMPANY_ID": "acme", "CLIPROXY_ENV_FILE": str(tmp_path / "none"),
+              "WORKTWINS_AI_AGENTS_STATE": str(tmp_path)})
+
+
+def test_service_generates_only_and_starts_from_the_first_chat(settings, tmp_path):
+    import sqlite3
     users = [{"user_id": "ai_1", "display_name": "Coder Agent", "role_file": "agents/roles/coder_agent.md"}]
-    conn = service.connection(settings, users)
-    assert conn["semantizer_target"] == "company_ai_user" and conn["company_id"] == COMPANY
+    home = tmp_path / "chat"
+    home.mkdir()
+    with sqlite3.connect(home / "language_models.sqlite3") as db:
+        db.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, created REAL)")
+        db.executemany("INSERT INTO turns (created) VALUES (?)", [(1764596444.9,), (1765000000.0,)])
+    s = settings.__class__(**{**settings.__dict__, "devagents_home": str(home)})
+    conn = service.connection(s, users)
+    assert conn["semantizer_target"] == "none" and conn["company_id"] == COMPANY
     assert conn["footprint_generator_module"] == "worktwins_ai_agents.footprint"
-    assert conn["firebase_credentials_file"] == str(settings.credentials_file)
-    assert conn["agent_home_root"] == str(settings.company_dir)
+    assert conn["agent_home_root"] == str(s.state_root)
     assert conn["share_representative_text"] is False and conn["include_transcript"] is False
+    assert "firebase_credentials_file" not in conn
+    assert conn["backfill_since"] == "2025-12-01T13:40:44Z"         # the oldest turn
     assert json.loads(conn["ai_users"]) == users
-    assert service.connection(settings, users, semantizer_url="http://127.0.0.1:9")["semantizer_url"] == "http://127.0.0.1:9"
+    limited = s.__class__(**{**s.__dict__, "backfill_since": "2026-12-05T00:00:00Z"})
+    assert service.connection(limited, users)["backfill_since"] == "2026-12-05T00:00:00Z"
+    assert "backfill_since" not in service.connection(settings, users)   # no store: nothing to read
 
 
-def test_service_waits_without_users_and_stops(settings, monkeypatch):
-    monkeypatch.setattr(service, "current_users", lambda s, sess: ([], "none"))
+def put_snapshot(settings, user_id, snapshot_id):
+    root = settings.user_dir(user_id) / "work_foot_print"
+    (root / "snapshots").mkdir(parents=True, exist_ok=True)
+    (root / "snapshots" / f"{snapshot_id}.json").write_text(json.dumps({"snapshot_id": snapshot_id,
+                                                                         "generated_at": "2026-12-09T10:00:00Z"}))
+    (root / "current.json").write_text(json.dumps({"path": f"snapshots/{snapshot_id}.json"}))
+
+
+class FakeSemantizer:
+    def __init__(self, status=None):
+        self.status = status
+        self.posts = []
+
+    def __call__(self, method, url, *, body=None, token=None, timeout=30, **kw):
+        if url.endswith("/health"):
+            return {"database": True, "schema_version": "workfootprint", "compatibility_ids": ["minilm"]}
+        self.posts.append((url, token, body))
+        if self.status:
+            raise HttpError(self.status, "nope")
+        return {"accepted": True, "records_accepted": 3, "affinity_rows_written": 12, "humans_compared": 2,
+                "ai_peers_compared": 1}
+
+
+def test_pending_footprints_are_submitted_once_per_snapshot(settings, monkeypatch):
+    users = [{"user_id": "ai_1"}, {"user_id": "ai_2"}]
+    put_snapshot(settings, "ai_1", "snap_a")
+    fake = FakeSemantizer()
+    monkeypatch.setattr(submit, "request_json", fake)
+    monkeypatch.setattr(submit, "build_body", lambda s, u: {"snapshot_id": "snap_a", "compatibility_id": "minilm"})
+    sub = submit.Submitter(settings)
+    results = sub.submit_pending(users, "tok")
+    assert [r["status"] for r in results] == ["submitted"]               # ai_2 has nothing yet
+    url, token, _ = fake.posts[0]
+    assert url == f"https://semantizer.worktwins.com/companies/{COMPANY}/ai-users/ai_1/workfootprints"
+    assert token == "tok"
+    done = submit.last_submitted(settings, "ai_1")
+    assert done["snapshot_id"] == "snap_a" and done["status"] == "submitted" and done["humans_compared"] == 2
+    assert sub.submit_pending(users, "tok") == [] and len(fake.posts) == 1   # not sent again
+    put_snapshot(settings, "ai_1", "snap_b")
+    assert submit.pending(settings, "ai_1")["snapshot_id"] == "snap_b"
+
+
+def test_refusals_are_handled_without_retry_loops(settings, monkeypatch):
+    users = [{"user_id": "ai_1"}, {"user_id": "ai_2"}]
+    put_snapshot(settings, "ai_1", "snap_a")
+    put_snapshot(settings, "ai_2", "snap_c")
+    monkeypatch.setattr(submit, "build_body", lambda s, u: {"compatibility_id": "minilm"})
+    forbidden = FakeSemantizer(403)
+    monkeypatch.setattr(submit, "request_json", forbidden)
+    sub = submit.Submitter(settings)
+    assert [r["status"] for r in sub.submit_pending(users, "tok-x")] == ["forbidden"]
+    assert sub.submit_pending(users, "tok-x") == []                       # that token is not tried again
+    assert submit.pending(settings, "ai_1")                               # the footprint keeps waiting
+    gone = []
+    monkeypatch.setattr(submit, "request_json", FakeSemantizer(401))
+    assert [r["status"] for r in sub.submit_pending(users, "tok-y", on_unauthorized=lambda: gone.append(1))] \
+        == ["unauthorized"]
+    assert gone == [1]
+    monkeypatch.setattr(submit, "request_json", FakeSemantizer(409))
+    assert [r["status"] for r in sub.submit_pending(users, "tok-z")] == ["stale", "stale"]
+    assert submit.pending(settings, "ai_1") == {} and submit.pending(settings, "ai_2") == {}
+
+
+def test_service_processes_without_a_session_and_posts_with_one(settings, monkeypatch):
+    users = [{"user_id": "ai_1", "display_name": "", "role_file": ""}]
+    settings.state_root.mkdir(parents=True, exist_ok=True)
+    settings.directory_file.write_text(json.dumps(users))                # list cached from an earlier session
+    started, posted = [], []
+    monkeypatch.setattr(service, "_stream", lambda s, u, stop: started.append(u) or stop.wait(5))
+    monkeypatch.setattr(service.directory, "load",
+                        lambda s, token: (users, "user_service" if token else "cache"))
+    svc = service.Service(settings, threading.Event())
+    monkeypatch.setattr(svc.submitter, "submit_pending", lambda u, token, on_unauthorized=None: posted.append(token))
+    svc.tick()
+    assert started == [users] and posted == []                            # processing, no posting
+    token = write_session(settings)
+    svc.tick()
+    assert posted == [token] and len(started) == 1                        # same list: stream kept
+    svc.close()
+
+
+def test_service_without_any_list_waits_for_the_first_session(settings, monkeypatch):
+    started = []
+    monkeypatch.setattr(service, "_stream", lambda s, u, stop: started.append(u) or stop.wait(5))
+    monkeypatch.setattr(service.directory, "load",
+                        lambda s, token: ([{"user_id": "ai_1"}], "user_service") if token else ([], "none"))
+    svc = service.Service(settings, threading.Event())
+    svc.tick()
+    assert started == []
+    write_session(settings)
+    svc.tick()
+    assert started == [[{"user_id": "ai_1"}]]
+    svc.close()
+
+
+def test_run_stops(settings, monkeypatch):
     monkeypatch.setattr(service, "prepare_environment", lambda s: None)
     stop = threading.Event()
     thread = threading.Thread(target=service.run, args=(settings, stop))
@@ -265,35 +358,6 @@ def test_service_waits_without_users_and_stops(settings, monkeypatch):
     stop.set()
     thread.join(timeout=5)
     assert not thread.is_alive()
-
-
-def test_service_notices_a_new_sign_in_within_a_minute(settings, monkeypatch):
-    answers = [([], "none"), ([{"user_id": "ai_1"}], "user_service")]
-    seen = []
-    stop = threading.Event()
-
-    def current(s, sess):
-        result = answers[min(len(seen), 1)]
-        seen.append(result[1])
-        return result
-
-    def fake_stream(s, users, stream_stop):
-        stop.set()
-
-    monkeypatch.setattr(service, "current_users", current)
-    monkeypatch.setattr(service, "prepare_environment", lambda s: None)
-    monkeypatch.setattr(service, "_stream", fake_stream)
-    monkeypatch.setattr(service, "NOT_SIGNED_IN_POLL_SECONDS", 0.05)
-    thread = threading.Thread(target=service.run, args=(settings, stop))
-    thread.start()
-    thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert seen[:2] == ["none", "user_service"]
-
-
-def test_settings_need_a_company(tmp_path):
-    with pytest.raises(SystemExit):
-        load({"WORKTWINS_COMPANY_ID": "acme"})
 
 
 def test_generator_commands_find_the_workfootprint_submodule_from_any_folder(tmp_path):
