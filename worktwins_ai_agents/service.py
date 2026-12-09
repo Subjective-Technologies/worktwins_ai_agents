@@ -97,6 +97,9 @@ def current_users(settings: Settings, session: Session) -> tuple[list[dict], str
     return directory.load(settings, token)
 
 
+NOT_SIGNED_IN_POLL_SECONDS = 60
+
+
 def run(settings: Settings, stop: threading.Event | None = None) -> None:
     """Run until stopped. Restarts the datasource stream when the AI user list changes."""
     prepare_environment(settings)
@@ -105,8 +108,11 @@ def run(settings: Settings, stop: threading.Event | None = None) -> None:
     while not stop.is_set():
         users, source = current_users(settings, session)
         if not users:
-            log.warning("no AI users (list source: %s); retrying in %d min", source, settings.directory_refresh_minutes)
-            stop.wait(settings.directory_refresh_minutes * 60)
+            # Not signed in yet (no list, no cache): look again every minute, so a
+            # `worktwins-ai-agents login` takes effect without a restart.
+            delay = NOT_SIGNED_IN_POLL_SECONDS if source == "none" else settings.directory_refresh_minutes * 60
+            log.warning("no AI users (list source: %s); retrying in %d s", source, delay)
+            stop.wait(delay)
             continue
         log.info("serving %d AI users of %s (list from %s)", len(users), settings.company_id, source)
         stream_stop = threading.Event()

@@ -267,6 +267,30 @@ def test_service_waits_without_users_and_stops(settings, monkeypatch):
     assert not thread.is_alive()
 
 
+def test_service_notices_a_new_sign_in_within_a_minute(settings, monkeypatch):
+    answers = [([], "none"), ([{"user_id": "ai_1"}], "user_service")]
+    seen = []
+    stop = threading.Event()
+
+    def current(s, sess):
+        result = answers[min(len(seen), 1)]
+        seen.append(result[1])
+        return result
+
+    def fake_stream(s, users, stream_stop):
+        stop.set()
+
+    monkeypatch.setattr(service, "current_users", current)
+    monkeypatch.setattr(service, "prepare_environment", lambda s: None)
+    monkeypatch.setattr(service, "_stream", fake_stream)
+    monkeypatch.setattr(service, "NOT_SIGNED_IN_POLL_SECONDS", 0.05)
+    thread = threading.Thread(target=service.run, args=(settings, stop))
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert seen[:2] == ["none", "user_service"]
+
+
 def test_settings_need_a_company(tmp_path):
     with pytest.raises(SystemExit):
         load({"WORKTWINS_COMPANY_ID": "acme"})
