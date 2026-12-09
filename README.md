@@ -70,7 +70,7 @@ git clone --recurse-submodules https://github.com/Subjective-Technologies/worktw
   /subjective/services/worktwins_ai_agents
 cd /subjective/services/worktwins_ai_agents
 python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt   # exact tested versions, CPU-only torch
+.venv/bin/pip install --no-deps -r requirements.txt   # the exact tested set, CPU-only torch
 .venv/bin/pip install --no-deps -e .
 HF_HOME=/var/lib/worktwins_ai_agents/hf .venv/bin/python -m worktwins_ai_agents.footprint install-embedding-model
 install -m 600 systemd/worktwins-ai-agents.env.example /etc/worktwins-ai-agents.env   # then set the company id

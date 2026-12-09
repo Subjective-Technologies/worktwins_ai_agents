@@ -1,6 +1,7 @@
 # Exact packages tested on the company server (Python 3.12, Ubuntu 24.04).
 # CPU-only torch: MiniLM embeddings only, no local language model.
-# company_setup.sh installs this file, then `pip install --no-deps -e .`.
+# The complete set (pip freeze): install with `pip install --no-deps -r requirements.txt`,
+# then `pip install --no-deps -e .`. company_setup.sh does both.
 --extra-index-url https://download.pytorch.org/whl/cpu
 about-time==4.2.1
 alive-progress==3.3.0
