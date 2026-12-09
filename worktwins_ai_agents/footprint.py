@@ -12,6 +12,14 @@ themselves, a quote per unit and capabilities whose action comes from a leading
 gerund or the evidence regexes of ``_text.py``. The generator then applies its
 own checks (subject and action supported by the evidence, generic and
 sensitive subjects dropped), so fallback capabilities meet the same bar.
+
+An AI user's role definition (the datasource's ``ep-definition-`` episodes)
+states what it owns and does, in the imperative ("Own deployment and CI/CD"),
+not as a record of work done, so the generator's observed-action check would
+reject every capability drawn from it. For a story made only of definition
+units, :class:`DeclaredRoleGenerator` keeps the model's action as declared; the
+subject must still appear in the role text, and generic or sensitive subjects
+are still dropped. Stories with any chat evidence keep every check.
 """
 
 from __future__ import annotations
@@ -33,6 +41,7 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z0-9+#./-]*")
 # Strongest first: the first action whose evidence regex matches a clause is proposed.
 _ACTION_ORDER = ("deployed", "tested", "debugged", "configured", "implemented", "designed", "documented",
                  "analyzed", "reviewed", "discussed", "studied")
+DEFINITION_EPISODE_PREFIX = "ep-definition-"
 
 
 def _datasource_module():
@@ -141,11 +150,33 @@ class FallbackStoryModel:
         return action, subject
 
 
+def declared_role_generator(G, T):
+    """The generator, accepting declared actions in stories made only of role-definition units."""
+
+    class DeclaredRoleGenerator(G):
+        def _accept_capabilities(self, caps, story_refs, refs, story_id, terms):
+            units = [refs[r] for r in story_refs if r in refs]
+            if not units or not all(str(u.get("episode_id") or "").startswith(DEFINITION_EPISODE_PREFIX)
+                                    for u in units):
+                return super()._accept_capabilities(caps, story_refs, refs, story_id, terms)
+            checks = T.action_supported, T.downgrade_action
+            T.action_supported = lambda action, text: True
+            T.downgrade_action = lambda action, text: action
+            try:
+                return super()._accept_capabilities(caps, story_refs, refs, story_id, terms)
+            finally:
+                T.action_supported, T.downgrade_action = checks
+
+    return DeclaredRoleGenerator
+
+
 def _generate(args, send) -> int:
     from workfootprint import _runtime as R
     from workfootprint import _text as T
-    from workfootprint.generator import WorkFootPrintGenerator as G
+    from workfootprint.generator import WorkFootPrintGenerator
     from workfootprint.__main__ import _read_episodes, _within
+
+    G = declared_role_generator(WorkFootPrintGenerator, T)
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"

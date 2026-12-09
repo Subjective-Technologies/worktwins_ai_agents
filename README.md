@@ -52,6 +52,17 @@ The service runs two independent parts. The service loop runs once a minute.
    `python -m worktwins_ai_agents.footprint generate`. That command is the
    `workfootprint` generator, with CLIProxy as `llm=` and MiniLM as `embedder=`.
    Each WorkFootPrint is saved under `ai_<id>/work_foot_print/`.
+
+   Each WorkFootPrint also includes the AI user's agent definition. That is its
+   role file in the published workflow, which DevAgents keeps under
+   `<devagents home>/workflows/<company>/<version>/`, plus its row of the
+   registry. So an AI user that has never chatted is still compared with
+   everyone else.
+
+   The definition is rebuilt once a day, dated at that run, and at once when the
+   role changes. Role text gives instructions, not a record of work done. For
+   stories made only of role text, the generator module therefore keeps the
+   action as declared. The subject must still appear in that text.
 2. **Posting happens only during a live session.** Each time a member's request
    to DevAgents passes its check (user id, Firebase token and company name),
    DevAgents writes that verified token to `session/session.json`. It writes

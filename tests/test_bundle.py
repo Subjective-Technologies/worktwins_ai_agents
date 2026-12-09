@@ -91,6 +91,36 @@ def test_fallback_stories_pass_the_generators_own_checks(tmp_path):
     assert body["capability_records"] and body["consent"]["share_representative_text"] is False
 
 
+class _DeclaringModel:
+    """Claims "deployed deployment infrastructure" for every story, as a model reading a role file would."""
+
+    def complete(self, system, user, max_new_tokens):
+        units = json.loads(user.split("INPUT_JSON:\n", 1)[1])["units"]
+        refs = [u["ref"] for u in units]
+        return json.dumps({"stories": [{
+            "refs": refs, "narrative_segments": [{"ref": refs[0], "quote": "Own infrastructure"}],
+            "capabilities": [{"action": "deployed", "subject": "deployment infrastructure", "evidence_refs": refs},
+                             {"action": "deployed", "subject": "kubernetes clusters", "evidence_refs": refs}]}]})
+
+
+ROLE_TEXT = "Own infrastructure, deployment, runtime topology, containers, CI/CD and operational verification."
+
+
+def test_a_role_definition_counts_as_declared_work_but_chats_stay_strict(tmp_path):
+    gen_class = footprint.declared_role_generator(G, T)
+    role = dict(episode(1, 0, "", ROLE_TEXT), id="ep-definition-abc123-00")
+    chat = episode(2, 0, "", ROLE_TEXT)
+    as_of = {"as_of": "2026-12-07T12:00:00Z"}
+    declared = gen_class(llm=_DeclaringModel(), embedder=FakeEmbedder(), output_dir=tmp_path / "a",
+                         use_lock=False).generate([role], as_of)
+    assert [(c["action_kind"], c["semantic_subject"]) for c in declared["capabilities"]] == [
+        ("deployed", "deployment infrastructure")]   # the subject must still be in the role text
+    observed = gen_class(llm=_DeclaringModel(), embedder=FakeEmbedder(), output_dir=tmp_path / "b",
+                         use_lock=False).generate([chat], as_of)
+    assert observed["capabilities"] == []             # a chat must show the deploy happened
+    assert T.action_supported("deployed", ROLE_TEXT) is False   # the module's own checks are restored
+
+
 class _DownClient:
     def __init__(self):
         self.calls = 0
