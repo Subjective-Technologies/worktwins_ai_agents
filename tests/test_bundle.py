@@ -336,6 +336,33 @@ def test_service_processes_without_a_session_and_posts_with_one(settings, monkey
     svc.close()
 
 
+def test_status_file_shows_the_service_without_secrets(settings, monkeypatch):
+    import stat
+    users = [{"user_id": "ai_1"}, {"user_id": "ai_2"}]
+    settings.state_root.mkdir(parents=True, exist_ok=True)
+    settings.directory_file.write_text(json.dumps(users))
+    put_snapshot(settings, "ai_1", "snap_a")
+    put_snapshot(settings, "ai_2", "snap_b")
+    submit._record(settings, "ai_2", {"snapshot_id": "snap_b"}, "submitted")
+    monkeypatch.setattr(service, "_stream", lambda s, u, stop: stop.wait(5))
+    monkeypatch.setattr(service.directory, "load", lambda s, token: (users, "cache"))
+    svc = service.Service(settings, threading.Event())
+    token = write_session(settings)
+    monkeypatch.setattr(svc.submitter, "submit_pending",
+                        lambda u, t, on_unauthorized=None: [{"user_id": "ai_1", "status": "forbidden"}])
+    svc.tick()
+    path = settings.state_root / "status.json"
+    data = json.loads(path.read_text())
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert data["company_id"] == COMPANY and data["ai_users"] == 2 and data["processing"] is True
+    assert data["pending"] == 1 and data["submitted"] == 1 and data["last_submission_at"]
+    assert data["live_session"]["live"] is True and data["live_session"]["expires_at"]
+    assert data["last_error"] == {"user_id": "ai_1", "status": "forbidden", "error": ""}
+    assert time.time() - data["heartbeat_epoch"] < 5
+    assert token not in path.read_text() and "uid-1" not in path.read_text() and "a@b.c" not in path.read_text()
+    svc.close()
+
+
 def test_service_without_any_list_waits_for_the_first_session(settings, monkeypatch):
     started = []
     monkeypatch.setattr(service, "_stream", lambda s, u, stop: started.append(u) or stop.wait(5))

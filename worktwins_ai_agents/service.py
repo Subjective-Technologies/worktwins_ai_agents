@@ -29,7 +29,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import directory
+from . import __version__, directory, submit
 from .session import LiveSession
 from .settings import Settings
 from .submit import Submitter
@@ -123,6 +123,8 @@ class Service:
         self.worker: threading.Thread | None = None
         self.stream_stop: threading.Event | None = None
         self.was_live: bool | None = None
+        self.started_at = time.time()
+        self.last_results: list[dict] = []
 
     def tick(self) -> None:
         token = self.session.token_or_none()
@@ -142,7 +144,10 @@ class Service:
         if self.users and (self.worker is None or not self.worker.is_alive()):
             self._start_stream()
         if token and self.users:
-            self.submitter.submit_pending(self.users, token, on_unauthorized=self.session.forget)
+            results = self.submitter.submit_pending(self.users, token, on_unauthorized=self.session.forget)
+            if results:
+                self.last_results = results
+        write_status(self)
 
     def _start_stream(self) -> None:
         log.info("processing %d AI users of %s", len(self.users), self.settings.company_id)
@@ -160,6 +165,51 @@ class Service:
 
     def close(self) -> None:
         self._stop_stream()
+
+
+STATUS_FILE = "status.json"
+HEARTBEAT_SECONDS = 180
+
+
+def status_snapshot(svc: "Service") -> dict:
+    """What the infrastructure page shows: no token, no user id, no chat text."""
+    settings = svc.settings
+    pending = submitted = 0
+    last_at = ""
+    for user in svc.users:
+        if submit.pending(settings, user["user_id"]):
+            pending += 1
+        done = submit.last_submitted(settings, user["user_id"])
+        if done.get("status") == "submitted":
+            submitted += 1
+            last_at = max(last_at, str(done.get("submitted_at") or ""))
+    live = svc.session.describe()
+    failures = [r for r in svc.last_results if r.get("status") not in ("submitted", "stale", "no_body")]
+    now = time.time()
+    return {
+        "service": "worktwins-ai-agents", "version": __version__, "pid": os.getpid(),
+        "started_at": datetime.fromtimestamp(svc.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "heartbeat_at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "heartbeat_epoch": now, "company_id": settings.company_id,
+        "live_session": {"live": bool(live.get("live")), "expires_at": live.get("expires_at", "")},
+        "ai_users": len(svc.users), "ai_user_list": svc.source,
+        "processing": bool(svc.worker is not None and svc.worker.is_alive()),
+        "pending": pending, "submitted": submitted, "last_submission_at": last_at,
+        "last_error": ({"user_id": failures[-1].get("user_id"), "status": failures[-1].get("status"),
+                        "error": failures[-1].get("error", "")} if failures else None),
+    }
+
+
+def write_status(svc: "Service") -> None:
+    """<data>/status.json, mode 644: DevAgents (the folder's owner) serves it at /api/ai-agents/status."""
+    path = svc.settings.state_root / STATUS_FILE
+    try:
+        tmp = path.with_name(f".{STATUS_FILE}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(status_snapshot(svc)), encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("status file not written: %s", exc)
 
 
 def run(settings: Settings, stop: threading.Event | None = None) -> None:
