@@ -198,8 +198,16 @@ def _generate(args, send) -> int:
     return 0
 
 
+def _use_workfootprint_dir() -> None:
+    """Make the ``workfootprint`` submodule importable when run outside its folder (setup, verify)."""
+    folder = str(Path(os.environ.get("WORKFOOTPRINT_DIR") or BUNDLE_ROOT / "subjective_workfootprint"))
+    if Path(folder, "workfootprint").is_dir() and folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    _use_workfootprint_dir()
     if not argv or argv[0] != "generate":
         # status, submission, export, install-embedding-model: the package's own commands.
         from workfootprint.__main__ import main as package_main

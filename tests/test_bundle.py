@@ -270,3 +270,22 @@ def test_service_waits_without_users_and_stops(settings, monkeypatch):
 def test_settings_need_a_company(tmp_path):
     with pytest.raises(SystemExit):
         load({"WORKTWINS_COMPANY_ID": "acme"})
+
+
+def test_generator_commands_find_the_workfootprint_submodule_from_any_folder(tmp_path):
+    # company_setup.sh and company_verify.sh run these from their own folder, with no PYTHONPATH.
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKFOOTPRINT_DIR")}
+    env["WORKFOOTPRINT_DIR"] = str(Path(workfootprint.__file__).resolve().parent.parent)
+    env["HF_HOME"] = str(tmp_path / "hf")
+    env["HF_HUB_OFFLINE"] = "1"
+    root = Path(__file__).resolve().parent.parent
+    env["PYTHONPATH"] = str(root)  # this package only, as the editable install provides it
+    proc = subprocess.run([sys.executable, "-m", "worktwins_ai_agents.footprint", "status"], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-500:]
+    events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert events and "embedding" in json.dumps(events)
