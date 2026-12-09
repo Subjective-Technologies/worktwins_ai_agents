@@ -1,0 +1,7 @@
+[submodule "subjective_workfootprint"]
+	path = subjective_workfootprint
+	url = https://github.com/Subjective-Technologies/subjective_workfootprint.git
+[submodule "plugins/subjective_aiagentsubjectivesnapshotdatasource_datasource"]
+	path = plugins/subjective_aiagentsubjectivesnapshotdatasource_datasource
+	url = https://github.com/Subjective-Technologies/subjective_aiagentsubjectivesnapshotdatasource_datasource
+	branch = main

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worktwins-ai-agents"
+version = "0.1.0"
+description = "Company-server service: AI users' devagents chats to WorkFootPrints, submitted to the semantizer."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+worktwins-ai-agents = "worktwins_ai_agents.cli:main"
+
+[tool.setuptools]
+packages = ["worktwins_ai_agents"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

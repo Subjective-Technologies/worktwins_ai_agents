@@ -1,0 +1,21 @@
+[Unit]
+Description=WorkTwins AI users' WorkFootPrints (devagents chats -> semantizer)
+After=network-online.target subjective-devagents-fastapi.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/worktwins-ai-agents.env
+WorkingDirectory=/subjective/services/worktwins_ai_agents
+ExecStart=/subjective/services/worktwins_ai_agents/.venv/bin/worktwins-ai-agents run
+Restart=always
+RestartSec=30
+# MiniLM and Python only: stay far below the box's memory.
+MemoryHigh=900M
+MemoryMax=1200M
+Nice=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
